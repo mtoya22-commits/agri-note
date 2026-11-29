@@ -5,7 +5,7 @@
    ============================================================= */
 "use strict";
 
-const APP_VERSION = "5.14";
+const APP_VERSION = "5.15";
 const PREVIEW = !!window.HATAKE_PREVIEW;      // claude.ai 上のプレビュー版
 const STORE_KEY = "hatake-note-v4";
 let DATA = null;
@@ -486,7 +486,7 @@ function putSettings(patch){
    - 受ける：起動時などに全件を取得し、未送信の変更がない行はシートの内容を正とする
    - 競合：シートの版が進んでいたら、updatedAt の新しい方を残す
    ============================================================= */
-let flushTimer = null, busy = false;
+let flushTimer = null, busy = false, busySince = 0;
 const TABLE_LIST = ["plantings","logs","frost","settings"];
 /* 保存先を変えたとき：行の版番号は前のシートのものなので全部 0 に戻す（＝新しいシートへ送る側に回る） */
 function resetSyncVersions(){
@@ -576,15 +576,33 @@ function scheduleFlush(ms){
   clearTimeout(flushTimer);
   flushTimer = setTimeout(()=>sync(false), ms==null?1500:ms);
 }
-async function post(payload){
-  const res = await fetch(state.sync.url, { method:"POST", body:JSON.stringify(payload), redirect:"follow" });
-  const j = await res.json(); if(!j.ok) throw new Error(j.error||"失敗"); return j;
+/* 通信は時間を区切る。iPhone でアプリを閉じている間に通信が止まると、fetch が終わらないまま残り、
+   busy のままになって以後の同期が全部素通りしていた（「今すぐ同期」も何もせず「同期しました」と出ていた） */
+const SYNC_TIMEOUT = 45000;
+async function fetchJSON(url, opt){
+  const ac = typeof AbortController==="function" ? new AbortController() : null;
+  const timer = ac ? setTimeout(()=>ac.abort(), SYNC_TIMEOUT) : null;
+  let res, text;
+  try{
+    res = await fetch(url, Object.assign({ redirect:"follow" }, opt||{}, ac ? { signal:ac.signal } : {}));
+    text = await res.text();
+  }catch(e){
+    if(e && e.name==="AbortError") throw new Error("時間内に返事がありませんでした");
+    throw e;
+  }finally{ clearTimeout(timer); }
+  let j;
+  try{ j = JSON.parse(text); }
+  catch(e){
+    // Google のログイン画面やエラーページ（HTML）が返ってきた
+    if(/<html|<!doctype/i.test(text)) throw new Error(res.status===404 ? "URLが見つかりません。デプロイを消した／作り直した可能性があります"
+      : "スクリプトから返事の代わりにGoogleの画面が返りました。アクセスできるユーザーが「全員」か、承認が切れていないか確認してください");
+    throw new Error("返事が読めませんでした（HTTP " + res.status + "）");
+  }
+  if(!j.ok) throw new Error(j.error||"失敗");
+  return j;
 }
-async function dump(){
-  const u = state.sync.url;
-  const res = await fetch(u + (u.includes("?")?"&":"?") + "action=dump", { redirect:"follow" });
-  const j = await res.json(); if(!j.ok) throw new Error(j.error||"失敗"); return j;
-}
+function post(payload){ return fetchJSON(state.sync.url, { method:"POST", body:JSON.stringify(payload) }); }
+function dump(){ const u = state.sync.url; return fetchJSON(u + (u.includes("?")?"&":"?") + "action=dump"); }
 async function push(){
   let guard = 0;
   while(state.sync.outbox.length && guard++ < 10){
@@ -646,9 +664,10 @@ async function pull(){
 }
 /* 送ってから受ける（受けた結果で競合が片づく） */
 async function sync(withPull){
-  if(PREVIEW || busy || !state.sync.url){ renderSyncDot(); return; }
+  if(PREVIEW || !state.sync.url){ renderSyncDot(); return; }
+  if(busy && Date.now() - busySince < SYNC_TIMEOUT * 3) return "busy";   // 念のため：長く残った busy は捨てる
   if(navigator.onLine===false){ state.sync.lastErr = "オフライン"; renderSyncDot(); return; }
-  busy = true;
+  busy = true; busySince = Date.now();
   const before = state.sync.conflicts;
   try{
     await push();
@@ -3107,16 +3126,19 @@ async function handle(act, el, ev){
       state.sync.url = url; state.sync.lastErr = ""; save();
       if(!url){ renderAll(); break; }
       el.disabled = true; el.textContent = "確認中…";
-      await sync(true);
+      if(await sync(true)==="busy"){ toast("前の同期がまだ終わっていません。少し待ってから「今すぐ同期」を押してください"); renderAll(); break; }
       toast(state.sync.lastErr ? "つながりませんでした。URLと公開設定（アクセス：全員）を確認してください" : "つながりました");
       break;
     }
-    case "sync-now": await sync(true); toast(state.sync.lastErr ? "送受信できませんでした" : "同期しました"); break;
+    case "sync-now": {
+      if(await sync(true)==="busy"){ toast("いま同期中です。少し待ってからもう一度押してください"); break; }
+      toast(state.sync.lastErr ? "送受信できませんでした" : "同期しました"); break;
+    }
     case "sync-restore": {
       if(!confirm("この端末の記録を捨てて、スプレッドシートの内容で作り直します。未送信の変更は失われます。よろしいですか？")) break;
       const keep = state.sync.url, asked = state.asked;
       state = emptyState(); state.sync.url = keep; state.asked = asked; state.settings.myCrops = DATA.crops.map(c=>c.id);
-      save(); await sync(true); toast(state.sync.lastErr ? "作り直せませんでした" : "スプレッドシートから作り直しました"); break;
+      save(); if(await sync(true)==="busy"){ toast("前の同期がまだ終わっていません。少し待ってから「今すぐ同期」を押してください"); break; } toast(state.sync.lastErr ? "作り直せませんでした" : "スプレッドシートから作り直しました"); break;
     }
   }
 }

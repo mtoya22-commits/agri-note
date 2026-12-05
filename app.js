@@ -5,7 +5,7 @@
    ============================================================= */
 "use strict";
 
-const APP_VERSION = "5.15";
+const APP_VERSION = "5.16";
 const PREVIEW = !!window.HATAKE_PREVIEW;      // claude.ai 上のプレビュー版
 const STORE_KEY = "hatake-note-v4";
 let DATA = null;
@@ -437,7 +437,7 @@ function seedSample(){
 }
 
 /* ---------- 変更はすべてここを通す（同期キューに積む） ---------- */
-function touch(o){ o.updatedAt = Date.now(); return o; }
+function touch(o){ o.updatedAt = Math.max(Date.now(), (Number(o.updatedAt)||0) + 1); return o; }   // 同じミリ秒の連続編集でも、あとの方が新しくなる
 function putPlanting(p){
   touch(p);
   const i = state.plantings.findIndex(x=>x.id===p.id);
@@ -486,7 +486,7 @@ function putSettings(patch){
    - 受ける：起動時などに全件を取得し、未送信の変更がない行はシートの内容を正とする
    - 競合：シートの版が進んでいたら、updatedAt の新しい方を残す
    ============================================================= */
-let flushTimer = null, busy = false, busySince = 0;
+let flushTimer = null, busy = false, queuedWhileBusy = false;
 const TABLE_LIST = ["plantings","logs","frost","settings"];
 /* 保存先を変えたとき：行の版番号は前のシートのものなので全部 0 に戻す（＝新しいシートへ送る側に回る） */
 function resetSyncVersions(){
@@ -581,11 +581,17 @@ function scheduleFlush(ms){
 const SYNC_TIMEOUT = 45000;
 async function fetchJSON(url, opt){
   const ac = typeof AbortController==="function" ? new AbortController() : null;
-  const timer = ac ? setTimeout(()=>ac.abort(), SYNC_TIMEOUT) : null;
+  let timer = null;
+  // 中断が効かない環境でも、時間が来たら待つのをやめる（遅れて届いた返事は捨てる）
+  const late = new Promise((_, rej)=>{ timer = setTimeout(()=>{ try{ ac && ac.abort(); }catch(e){} rej(new Error("時間内に返事がありませんでした")); }, SYNC_TIMEOUT); });
   let res, text;
   try{
-    res = await fetch(url, Object.assign({ redirect:"follow" }, opt||{}, ac ? { signal:ac.signal } : {}));
-    text = await res.text();
+    const go = (async ()=>{
+      const r = await fetch(url, Object.assign({ redirect:"follow" }, opt||{}, ac ? { signal:ac.signal } : {}));
+      return [r, await r.text()];
+    })();
+    go.catch(()=>{});
+    [res, text] = await Promise.race([go, late]);
   }catch(e){
     if(e && e.name==="AbortError") throw new Error("時間内に返事がありませんでした");
     throw e;
@@ -613,6 +619,15 @@ async function push(){
     batch.forEach(op=>{
       const r = byKey[op.table+"|"+op.id]; if(!r) return;
       const qi = state.sync.outbox.indexOf(op);
+      if(qi<0){
+        // 送っている間に同じ行が再編集され、キューの op が新しいものに差し替わった。
+        // 端末の行はもう新しい編集なので、この古い応答では触らない（シートの内容で戻さない）
+        const newer = state.sync.outbox.find(x=>x.table===op.table && x.id===op.id);
+        if(newer && r.status==="ok") newer.baseVersion = r.version;   // シートにあるのは自分の1つ前の編集 → その版の上に重ねる
+        // 競合なら版は元のまま：新しい op を送ったときに競合として返り、その編集の updatedAt で通常どおり判定される
+        requeue = true;
+        return;
+      }
       if(r.status==="ok"){
         if(qi>=0) state.sync.outbox.splice(qi,1);
         const local = localRows(op.table).find(x=>(op.table==="settings"||x.id===op.id));
@@ -665,9 +680,10 @@ async function pull(){
 /* 送ってから受ける（受けた結果で競合が片づく） */
 async function sync(withPull){
   if(PREVIEW || !state.sync.url){ renderSyncDot(); return; }
-  if(busy && Date.now() - busySince < SYNC_TIMEOUT * 3) return "busy";   // 念のため：長く残った busy は捨てる
+  // 同期は1本だけ。busy は始めた同期が自分の finally でだけ解除する（通信は fetchJSON で必ず時間内に終わる）
+  if(busy){ queuedWhileBusy = true; return "busy"; }
   if(navigator.onLine===false){ state.sync.lastErr = "オフライン"; renderSyncDot(); return; }
-  busy = true; busySince = Date.now();
+  busy = true; queuedWhileBusy = false;
   const before = state.sync.conflicts;
   try{
     await push();
@@ -677,6 +693,8 @@ async function sync(withPull){
     state.sync.lastErr = "送受信できませんでした（" + (e.message||"通信エラー") + "）";
   }finally{
     busy = false; save();
+    // 同期中に積まれた変更・要求は、終わってからすぐ送る（次の60秒を待たない）
+    if(queuedWhileBusy && !state.sync.lastErr && state.sync.outbox.length){ queuedWhileBusy = false; scheduleFlush(300); }
     if(state.sync.conflicts > before) toast("別の端末やシートでの変更と重なったため、新しい方を残しました");
     renderAll();
   }
@@ -3116,6 +3134,7 @@ async function handle(act, el, ev){
 
     /* ---- 同期 ---- */
     case "sync-connect": {
+      if(busy){ toast("いま同期中です。終わってからもう一度押してください"); break; }   // 同期中に保存先を変えると、前のシートの返事が新しい保存先の版番号に混ざる
       const url = ($("#set-url").value||"").trim();
       if(url && !/^https:\/\/script\.google(usercontent)?\.com\//.test(url)){ alert("Apps Script のウェブアプリURL（https://script.google.com/macros/s/…/exec）を貼ってください。"); break; }
       if(url && state.sync.url && url !== state.sync.url){
@@ -3126,19 +3145,20 @@ async function handle(act, el, ev){
       state.sync.url = url; state.sync.lastErr = ""; save();
       if(!url){ renderAll(); break; }
       el.disabled = true; el.textContent = "確認中…";
-      if(await sync(true)==="busy"){ toast("前の同期がまだ終わっていません。少し待ってから「今すぐ同期」を押してください"); renderAll(); break; }
+      await sync(true);
       toast(state.sync.lastErr ? "つながりませんでした。URLと公開設定（アクセス：全員）を確認してください" : "つながりました");
       break;
     }
     case "sync-now": {
-      if(await sync(true)==="busy"){ toast("いま同期中です。少し待ってからもう一度押してください"); break; }
+      if(await sync(true)==="busy"){ toast("いま同期中です。終わったら続けて送ります"); break; }
       toast(state.sync.lastErr ? "送受信できませんでした" : "同期しました"); break;
     }
     case "sync-restore": {
+      if(busy){ toast("いま同期中です。終わってからもう一度押してください"); break; }
       if(!confirm("この端末の記録を捨てて、スプレッドシートの内容で作り直します。未送信の変更は失われます。よろしいですか？")) break;
       const keep = state.sync.url, asked = state.asked;
       state = emptyState(); state.sync.url = keep; state.asked = asked; state.settings.myCrops = DATA.crops.map(c=>c.id);
-      save(); if(await sync(true)==="busy"){ toast("前の同期がまだ終わっていません。少し待ってから「今すぐ同期」を押してください"); break; } toast(state.sync.lastErr ? "作り直せませんでした" : "スプレッドシートから作り直しました"); break;
+      save(); await sync(true); toast(state.sync.lastErr ? "作り直せませんでした" : "スプレッドシートから作り直しました"); break;
     }
   }
 }

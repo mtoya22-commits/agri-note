@@ -87,6 +87,27 @@ T("送信中に2→7と直し、その間の別端末の変更(4)が2より新�
   e.api.putLog({...e.ctx.state.logs[0],qty:7}); rel(); await a;
   assert.equal(e.srv.sh.logs[0].qty,7,"シート"); assert.equal(e.ctx.state.logs[0].qty,7,"端末");
 });
+T("自動送信中に「今すぐ同期」：先発の送信後、未送信0件でも受信(GET)が1回行われる", async()=>{
+  const e=setup(); let rel; e.setHook((c,respond)=>c.isPost&&!rel? new Promise(r=>rel=()=>r(respond())):Promise.resolve(respond()));
+  e.api.putLog({id:"l1",plantingId:"p",taskId:"t",date:"2026-12-01",type:"work"});
+  e.srv.sh.logs.push({id:"x",plantingId:"p",taskId:"t",date:"2026-12-02",type:"work",updatedAt:1,version:1});   // 別端末の記録
+  const a=e.api.sync(false); await wait(5);
+  assert.equal(await e.api.sync(true),"busy");
+  rel(); await a; assert.equal(e.ctx.state.sync.outbox.length,0);
+  await wait(500);
+  assert.ok(e.calls.some(c=>!c.isPost),"GETが発生"); assert.ok(e.ctx.state.logs.find(l=>l.id==="x"),"別端末の記録を取り込む");
+});
+T("受信の予約は、待機中の編集で送信タイマーが掛け直されても消えない", async()=>{
+  const e=setup(); let rel; e.setHook((c,respond)=>c.isPost&&!rel? new Promise(r=>rel=()=>r(respond())):Promise.resolve(respond()));
+  e.api.putLog({id:"l1",plantingId:"p",taskId:"t",date:"2026-12-01",type:"work"});
+  e.srv.sh.logs.push({id:"x",plantingId:"p",taskId:"t",date:"2026-12-02",type:"work",updatedAt:1,version:1});
+  const a=e.api.sync(false); await wait(5);
+  assert.equal(await e.api.sync(true),"busy");
+  rel(); await a; await wait(100);
+  e.api.putLog({id:"l2",plantingId:"p",taskId:"t",date:"2026-12-03",type:"work"});   // 300ms の予約を 1500ms に掛け直す
+  await wait(1700);
+  assert.ok(e.ctx.state.logs.find(l=>l.id==="x"),"取り込む"); assert.ok(e.srv.sh.logs.find(r=>r.id==="l2"),"送る");
+});
 T("別端末の方が新しければ、従来どおりシートを採用", async()=>{
   const e=setup(); e.ctx.state.logs.push({id:"h",plantingId:"p",taskId:"t",date:"2026-12-01",type:"harvest",qty:1,_v:1,updatedAt:0});
   e.api.putLog({...e.ctx.state.logs[0],qty:2});

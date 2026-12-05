@@ -5,7 +5,7 @@
    ============================================================= */
 "use strict";
 
-const APP_VERSION = "5.16";
+const APP_VERSION = "5.17";
 const PREVIEW = !!window.HATAKE_PREVIEW;      // claude.ai 上のプレビュー版
 const STORE_KEY = "hatake-note-v4";
 let DATA = null;
@@ -487,6 +487,7 @@ function putSettings(patch){
    - 競合：シートの版が進んでいたら、updatedAt の新しい方を残す
    ============================================================= */
 let flushTimer = null, busy = false, queuedWhileBusy = false;
+let pullWanted = false;   // 同期中に「受信も」頼まれた。次に始まる同期（送信タイマーからのものも）を全件同期にする
 const TABLE_LIST = ["plantings","logs","frost","settings"];
 /* 保存先を変えたとき：行の版番号は前のシートのものなので全部 0 に戻す（＝新しいシートへ送る側に回る） */
 function resetSyncVersions(){
@@ -681,9 +682,10 @@ async function pull(){
 async function sync(withPull){
   if(PREVIEW || !state.sync.url){ renderSyncDot(); return; }
   // 同期は1本だけ。busy は始めた同期が自分の finally でだけ解除する（通信は fetchJSON で必ず時間内に終わる）
-  if(busy){ queuedWhileBusy = true; return "busy"; }
+  if(busy){ queuedWhileBusy = true; if(withPull) pullWanted = true; return "busy"; }
   if(navigator.onLine===false){ state.sync.lastErr = "オフライン"; renderSyncDot(); return; }
   busy = true; queuedWhileBusy = false;
+  if(pullWanted){ withPull = true; pullWanted = false; }
   const before = state.sync.conflicts;
   try{
     await push();
@@ -691,10 +693,12 @@ async function sync(withPull){
     state.sync.lastOk = Date.now(); state.sync.lastErr = "";
   }catch(e){
     state.sync.lastErr = "送受信できませんでした（" + (e.message||"通信エラー") + "）";
+    if(withPull) pullWanted = true;   // 受信できなかった要求は、次の同期に持ち越す
   }finally{
     busy = false; save();
     // 同期中に積まれた変更・要求は、終わってからすぐ送る（次の60秒を待たない）
-    if(queuedWhileBusy && !state.sync.lastErr && state.sync.outbox.length){ queuedWhileBusy = false; scheduleFlush(300); }
+    // 受信の要求が残っていれば、未送信0件でも全件同期を1回行う
+    if(!state.sync.lastErr && (pullWanted || (queuedWhileBusy && state.sync.outbox.length))){ queuedWhileBusy = false; scheduleFlush(300); }
     if(state.sync.conflicts > before) toast("別の端末やシートでの変更と重なったため、新しい方を残しました");
     renderAll();
   }
@@ -3150,7 +3154,7 @@ async function handle(act, el, ev){
       break;
     }
     case "sync-now": {
-      if(await sync(true)==="busy"){ toast("いま同期中です。終わったら続けて送ります"); break; }
+      if(await sync(true)==="busy"){ toast("いま同期中です。終わったら続けて同期します"); break; }
       toast(state.sync.lastErr ? "送受信できませんでした" : "同期しました"); break;
     }
     case "sync-restore": {

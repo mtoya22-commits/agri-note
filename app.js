@@ -2,6 +2,18 @@
    畑ノート v4
    - 作物データ・地域の霜平年値は crops.json（GitHub上で直接編集できる）
    - 記録はこの端末に保存し、Googleスプレッドシートと双方向に同期
+
+   構成（このファイル1本・セクション見出しは「/* ====」で検索）：
+     ユーティリティ／畝と区画／位置（v5）／地域（霜の平年値）と季節／
+     新しい版のお知らせ／状態と保存／Googleスプレッドシート同期（双方向）／
+     作付けの期間／開始作業と栽培の起点／作業の種類と許容幅／やることの計算／
+     適期／検査（重複・連作・日照・霜）／霜リスク／実績からの補正提案／
+     収穫の表示用まとめ／描画／シート／畝のバーと株を置く／
+     段階3：畝の中のおすすめの位置／操作／起動
+   ※ 同期セクションの一部（touch〜putFrost の範囲と、
+     let flushTimer 以降〜online イベントまでの範囲）は
+     tests/sync.test.cjs が文字列マーカーで切り出して実行する。
+     その範囲の関数名と並びは変えないこと。
    ============================================================= */
 "use strict";
 
@@ -23,6 +35,7 @@ function slash(d){ return `${d.getFullYear()}/${d.getMonth()+1}/${d.getDate()}`;
 function addD(d,n){ const x = new Date(d); x.setDate(x.getDate()+n); return x; }
 function diffD(a,b){ return Math.round((a-b)/MS); }
 const maxD = (a,b) => a > b ? a : b, minD = (a,b) => a < b ? a : b;
+const byDate = (a,b) => a.date<b.date ? -1 : 1;   // 日付文字列の昇順
 function jp(d){ return (d.getMonth()+1)+"/"+d.getDate()+"("+"日月火水木金土"[d.getDay()]+")"; }
 /* 今年でなければ年も出す（去年の作付けと今年のものを取り違えないため） */
 function jpy(d){ return d.getFullYear()===today().getFullYear() ? jp(d) : `${d.getFullYear()}/${d.getMonth()+1}/${d.getDate()}`; }
@@ -122,9 +135,10 @@ function winterDays(iv){
 const slotsOf  = b => Array.from({length:DIV}, (_,i) => b+(i+1));
 const slotIdx  = s => parseInt(s.slice(1),10);
 const slotBed  = s => String(s||"")[0];
-const ALL_SLOTS = BEDS.flatMap(b => slotsOf(b.id));
 const bedById  = id => BEDS.find(b => b.id===id);
 const cropById = id => DATA.crops.find(c => c.id===id);
+const plantingById = id => state.plantings.find(p => p.id===id);
+const logById      = id => state.logs.find(l => l.id===id);
 const needOf   = id => (cropById(id)||{}).slotsNeeded || 1;
 const shareLabel = n => n>=DIV ? "畝まるごと" : n===DIV/2 ? "畝の半分" : `${n}/${DIV}畝`;
 const bedOf    = p => bedById(p.bedId || slotBed((p.slots||[])[0]));
@@ -239,7 +253,7 @@ function spotEnd(p, sp, e){ e = e || expectedEnd(p); return sp.endDate ? minD(e,
 /* 場所 area と重なる作付け（同じ畝）を、時期の早い順に */
 function plantingsAt(area, bedId, pred){
   return state.plantings.filter(p=>{ const b = bedOf(p); return b && b.id===bedId && spotsOf(p).some(sp=>spotsClash(sp, area, bedId)) && (!pred||pred(p)); })
-    .sort((a,b)=>a.date<b.date?-1:1);
+    .sort(byDate);
 }
 /* 作付け p が場所 area を使う期間（重なる位置のうち一番遅い終わりまで） */
 function intervalAt(p, area, bedId){
@@ -714,7 +728,7 @@ setInterval(()=>{ if(state && state.sync.outbox.length) sync(false); }, 60000);
 /* =============================================================
    作付けの期間（区画の予約）
    ============================================================= */
-function logsFor(pid, tid){ return state.logs.filter(l=>l.plantingId===pid && l.taskId===tid).sort((a,b)=>a.date<b.date?-1:1); }
+function logsFor(pid, tid){ return state.logs.filter(l=>l.plantingId===pid && l.taskId===tid).sort(byDate); }
 
 /* =============================================================
    開始作業（播種・定植）と栽培の起点
@@ -1043,10 +1057,6 @@ function rotationCheckAt(cands, bedId, cropId, dateStr, ignoreId){
   });
   return out;
 }
-function rotationCheck(slots, cropId, dateStr, ignoreId){
-  if(!slots || !slots.length) return [];
-  return rotationCheckAt(slots.map(slotSpot), slotBed(slots[0]), cropId, dateStr, ignoreId);
-}
 function rotationText(h){
   const r = h.rule, need = y => Math.max(0, Math.round(y*YEAR) - h.gap);
   const lines = [];
@@ -1298,7 +1308,7 @@ function offsetSuggestions(){
   state.plantings.forEach(p=>{
     const c = cropById(p.cropId); if(!c) return;
     const ht = c.tasks.find(t=>t.kind==="harvest"); if(!ht) return;
-    const hs = state.logs.filter(l=>l.plantingId===p.id && l.type==="harvest" && l.qty > 0).sort((a,b)=>a.date<b.date?-1:1);   // 量0の記録は初収穫と見なさない
+    const hs = state.logs.filter(l=>l.plantingId===p.id && l.type==="harvest" && l.qty > 0).sort(byDate);   // 量0の記録は初収穫と見なさない
     if(!hs.length) return;
     const base = actualStart(p) || parseD(p.date);
     const std = ht.trigger.type==="offset" ? addD(base, ht.trigger.days) : resolveCal(ht.trigger.when, base);
@@ -1518,7 +1528,7 @@ function renderField(){
   const t0 = today();
   let h = `<div class="sect"><div class="sect-head"><h2>畝</h2><span class="count">タップして植える</span></div>`;
   BEDS.forEach(bed=>{
-    const ps = state.plantings.filter(p=>p.status!=="done" && bedOf(p).id===bed.id && expectedEnd(p) >= t0).sort((a,b)=>a.date<b.date?-1:1);
+    const ps = state.plantings.filter(p=>p.status!=="done" && bedOf(p).id===bed.id && expectedEnd(p) >= t0).sort(byDate);
     h += `<div class="card bedcard" data-b="${bed.id}">
       <div class="bedhead"><span class="bed" data-b="${bed.id}">${bed.id}</span><span class="bedname">${esc(bed.name)}</span><span class="bednote">${esc(bedNote(bed.id))}</span></div>
       ${bedBarHtml(bed.id)}
@@ -1566,7 +1576,7 @@ function renderField(){
 let logYear = null, logCrop = "";
 function plantingSpan(p){
   const t0 = today();
-  const hs = state.logs.filter(l=>l.plantingId===p.id && l.type==="harvest").sort((a,b)=>a.date<b.date?-1:1);
+  const hs = state.logs.filter(l=>l.plantingId===p.id && l.type==="harvest").sort(byDate);
   const start = actualStart(p) || parseD(p.date), planned = start > t0;
   const end = planned ? null : p.status==="done" ? expectedEnd(p) : maxD(t0, lastLogDate(p)||start);
   const hFirst = hs.length ? parseD(hs[0].date) : null;
@@ -1579,7 +1589,7 @@ function monthsBetween(a,b){ return (b.getFullYear()-a.getFullYear())*12 + (b.ge
 function rowEnd(r){ return r.sp.end || expectedEnd(r.p); }
 
 function histRow(g){
-  const p = state.plantings.find(x=>x.id===g.plantingId);
+  const p = plantingById(g.plantingId);
   const c = p ? cropById(p.cropId) : null, t = c ? c.tasks.find(x=>x.id===g.taskId) : null;
   const isH = g.type==="harvest";
   const act = isH && g.logs.length>1 ? `data-act="harvest-day" data-p="${g.plantingId}" data-d="${g.date}"` : `data-act="log" data-l="${g.logs[0].id}"`;
@@ -1642,7 +1652,7 @@ function drawGantt(){
   const t0 = today(), compare = !!logCrop;
   let rows, x0, x1;
   if(compare){
-    rows = state.plantings.filter(p=>p.cropId===logCrop).sort((a,b)=>a.date<b.date?-1:1)
+    rows = state.plantings.filter(p=>p.cropId===logCrop).sort(byDate)
       .map(p=>({p, sp:plantingSpan(p), label:`${parseD(p.date).getFullYear()}年`, sub:`${bedOf(p).id}-${slotNums(p)}`}));
     const rel = (d, p) => diffD(d, new Date(parseD(p.date).getFullYear(),0,1));
     let lo = Infinity, hi = -Infinity;
@@ -1862,7 +1872,7 @@ function finishDefault(p){
   return d > fmtD(today()) ? fmtD(today()) : d;
 }
 function openFinish(pid){
-  const p = state.plantings.find(x=>x.id===pid); if(!p) return;
+  const p = plantingById(pid); if(!p) return;
   fin = { pid, def:finishDefault(p) };
   const c = cropById(p.cropId), hs = state.logs.filter(l=>l.plantingId===p.id && l.type==="harvest");
   const t = fmtD(today());
@@ -1875,7 +1885,7 @@ function openFinish(pid){
   wireDoneDate($("#sheet"));
 }
 function saveFinish(){
-  const p = state.plantings.find(x=>x.id===fin.pid); if(!p) return;
+  const p = plantingById(fin.pid); if(!p) return;
   const d = pickedDate("fin-date");
   if(d < p.date){ alert(`${cropById(p.cropId).name}を始めた日（${jp(parseD(p.date))}）より前にはできません。`); return; }
   p.status = "done"; p.endDate = d;
@@ -1891,7 +1901,7 @@ function wireDoneDate(root){
 
 /* ---------- やること（チェックリスト） ---------- */
 function openTask(pid, tid, dueStr){
-  const p = state.plantings.find(x=>x.id===pid); if(!p) return;
+  const p = plantingById(pid); if(!p) return;
   const crop = cropById(p.cropId), task = crop.tasks.find(t=>t.id===tid); if(!task) return;
   const bed = bedOf(p), due = parseD(dueStr), n = diffD(due, today()), isH = task.kind==="harvest";
   const when = isH && task.trigger.repeat ? "収穫期" : n<0 ? (task.routine?"今週の見回り":`${jp(due)}・${-n}日 遅れ`) : n===0 ? `${jp(due)}・今日` : `${jp(due)}・${n}日後`;
@@ -2172,7 +2182,7 @@ const ppRange = () => pp.kind==="plant" ? {from:pp.x, to:pp.x} : {from:pp.from, 
 /* まとまりの長さ：株間が分かれば 株数÷条数（切り上げ）×株間。分からなければ決めない（null） */
 function groupLen(c, n, rows){ const sc = spacingOf(c); return sc ? Math.ceil(n / Math.max(1, rows)) * sc.min : null; }
 const roundUp = v => Math.ceil(v / GRID) * GRID;
-function anchorSpot(){ const a = pp.anchor && state.plantings.find(p=>p.id===pp.anchor.pid); return a ? { p:a, sp:spotsOf(a)[pp.anchor.i], c:cropById(a.cropId) } : null; }
+function anchorSpot(){ const a = pp.anchor && plantingById(pp.anchor.pid); return a ? { p:a, sp:spotsOf(a)[pp.anchor.i], c:cropById(a.cropId) } : null; }
 /* 隣に置くときの開始位置（株なら中心、まとまり・帯なら左端）。prev＝隣の位置 {sp, cropId}
    株と株：両方の株間が分かれば平均（同じ作物ならその株間）／片方だけなら分かる側の株間＋「要確認」／どちらも不明なら「仮置き」
    株の隣にまとまり・帯：その株の株間の半分をあける／まとまり・帯の隣に株：置く株の株間の半分をあける／まとまり・帯どうし：接する */
@@ -2296,7 +2306,7 @@ function renderPlaceSheet(){
   const c = cropById(pp.cropId), sc = spacingOf(c), sp = ppSpot(), r = ppRange();
   const bs = batchesFor(pp.bed, pp.cropId, pp.date, pp.variety);
   if(pp.add && !bs.some(b=>b.id===pp.add)) pp.add = null;
-  const batch = pp.add ? state.plantings.find(p=>p.id===pp.add) : null;
+  const batch = pp.add ? plantingById(pp.add) : null;
   const date = batch ? startDateOf(batch) : pp.date;
   const ws = checkAt([sp], pp.bed, pp.cropId, date);
   const old = scriptTooOld(), nb = neighborsOf(r);
@@ -2352,7 +2362,7 @@ function savePlace(){
   if(pp && pp.edit){ if(!scriptTooOld()) saveEdit(); return; }
   if(!pp || !pp.cropId || scriptTooOld()) return;
   ppSync();
-  const c = cropById(pp.cropId), batch = pp.add ? state.plantings.find(p=>p.id===pp.add) : null;
+  const c = cropById(pp.cropId), batch = pp.add ? plantingById(pp.add) : null;
   const date = batch ? startDateOf(batch) : pp.date, sp = ppSpot();
   const ws = checkAt([sp], pp.bed, pp.cropId, date);
   if(blocking(ws)) return;
@@ -2377,7 +2387,7 @@ function savePlace(){
 }
 /* 置いた位置をタップ：左右に植える・作付けを開く */
 function openSpot(pid, i){
-  const p = state.plantings.find(x=>x.id===pid); if(!p) return;
+  const p = plantingById(pid); if(!p) return;
   const c = cropById(p.cropId), sp = spotsOf(p)[i]; if(!sp) return;
   const what = sp.kind==="plant" ? "" : sp.kind==="group" ? `×${sp.n}${(sp.rows||1)>1?`・${sp.rows}条`:""}${aliveOf(sp)<(sp.n||1)?`（生育中${aliveOf(sp)}）`:""}` : "（帯）";
   showSheet(`<h3>${esc(iconOf(c))} ${esc(c.name)}${what}（${esc(spotLabel(sp))}）</h3>
@@ -2508,7 +2518,7 @@ function withoutSpot(p, i, fn){
   try{ return fn(); } finally { p.spots = orig; }
 }
 function openSpotEdit(pid, i){
-  const p = state.plantings.find(x=>x.id===pid); if(!p || !p.spots || !p.spots[i]) return;
+  const p = plantingById(pid); if(!p || !p.spots || !p.spots[i]) return;
   const sp = p.spots[i];
   pp = { edit:{pid, i}, bed:bedOf(p).id, cropId:p.cropId, kind:sp.kind, x:sp.center, from:sp.from, len:(sp.to||0)-(sp.from||0),
          n:sp.n||1, rows:sp.rows||1, keepSpace:sp.space, anchor:null, x0:null, date:startDateOf(p), note:"", add:null };
@@ -2516,12 +2526,12 @@ function openSpotEdit(pid, i){
   renderEditSheet();
 }
 function editedSpot(){
-  const p = state.plantings.find(x=>x.id===pp.edit.pid), orig = p.spots[pp.edit.i], sp = ppSpot();
+  const p = plantingById(pp.edit.pid), orig = p.spots[pp.edit.i], sp = ppSpot();
   if(orig.endDate) sp.endDate = orig.endDate;
   return sp;
 }
 function renderEditSheet(){
-  const p = state.plantings.find(x=>x.id===pp.edit.pid); if(!p) return;
+  const p = plantingById(pp.edit.pid); if(!p) return;
   const c = cropById(p.cropId), L = bedDims(pp.bed).lengthCm, sp = editedSpot();
   let ws, bar, nb;
   withoutSpot(p, pp.edit.i, ()=>{ ws = checkAt([sp], pp.bed, p.cropId, pp.date); bar = bedBarHtml(pp.bed, {mini:true, cand:{spot:sp, crop:c}}); nb = neighborsOf(ppRange()); });
@@ -2544,7 +2554,7 @@ function renderEditSheet(){
   showSheet(h);
 }
 function saveEdit(){
-  const p = state.plantings.find(x=>x.id===pp.edit.pid); if(!p) return;
+  const p = plantingById(pp.edit.pid); if(!p) return;
   const i = pp.edit.i, orig = p.spots[i], sp = editedSpot();
   const ws = withoutSpot(p, i, ()=>checkAt([sp], pp.bed, p.cropId, pp.date));
   if(blocking(ws)) return;
@@ -2556,7 +2566,7 @@ function saveEdit(){
   closeSheet(); renderAll(); toast(`位置を直しました（${spotLabel(sp)}）`);
 }
 function removeSpot(pid, i){
-  const p = state.plantings.find(x=>x.id===pid); if(!p || !p.spots || !p.spots[i]) return;
+  const p = plantingById(pid); if(!p || !p.spots || !p.spots[i]) return;
   const c = cropById(p.cropId), sp = p.spots[i];
   if(p.spots.length===1){ alert("この作付けの最後の位置なので消せません。作付けごと消すときは、作付けを開いて「修正・メモ・削除」から削除してください。"); return; }
   if(!confirm(`${c.name}（${spotLabel(sp)}）の位置を消しますか？\n置き間違いの修正用です。作付けのやることや記録はそのまま残ります。`)) return;
@@ -2618,12 +2628,12 @@ function groupPlants(sp){
 }
 let es = null;
 function openEnd(pid, i, mode){
-  const p = state.plantings.find(x=>x.id===pid); if(!p || !p.spots || !p.spots[i]) return;
+  const p = plantingById(pid); if(!p || !p.spots || !p.spots[i]) return;
   es = { pid, i, mode, pick:null, convert:true };
   renderEndSheet();
 }
 function renderEndSheet(){
-  const p = state.plantings.find(x=>x.id===es.pid), sp = p.spots[es.i], c = cropById(p.cropId);
+  const p = plantingById(es.pid), sp = p.spots[es.i], c = cropById(p.cropId);
   const title = es.mode==="lost" ? "1株減った（どれかは不明）" : es.mode==="pick" ? "株を選んで終える" : sp.kind==="band" ? "この帯を終える" : "この株を終える";
   let body = "";
   if(sp.kind==="group"){
@@ -2644,7 +2654,7 @@ function renderEndSheet(){
   const cv = $("#es-conv"); if(cv) cv.addEventListener("change", ()=>{ es.convert = cv.checked; });
 }
 function saveEnd(){
-  const p = state.plantings.find(x=>x.id===es.pid); if(!p) return;
+  const p = plantingById(es.pid); if(!p) return;
   const date = pickedDate("es-date"), sp = p.spots[es.i];
   if(es.mode==="lost") return groupLose(p, es.i, date);
   if(es.mode==="pick"){ if(!es.pick) return; return groupEndPlant(p, es.i, es.pick.row, es.pick.index, date, es.convert); }
@@ -2652,7 +2662,7 @@ function saveEnd(){
 }
 /* 終了の取り消し（記録の間違い） */
 function unendSpot(pid, i, what, k){
-  const p = state.plantings.find(x=>x.id===pid); if(!p || !p.spots || !p.spots[i]) return;
+  const p = plantingById(pid); if(!p || !p.spots || !p.spots[i]) return;
   const sp = Object.assign({}, p.spots[i]);
   if(what==="spot") delete sp.endDate;
   if(what==="lost"){ sp.lost = Math.max(0, (sp.lost||0) - 1); if(!sp.lost) delete sp.lost; delete sp.endDate; }
@@ -2853,7 +2863,7 @@ function openRecommended(cropId){
 
 /* ---------- 作付けの詳細 ---------- */
 function openPlanting(pid){
-  const p = state.plantings.find(x=>x.id===pid); if(!p) return;
+  const p = plantingById(pid); if(!p) return;
   const c = cropById(p.cropId), bed = bedOf(p), t0 = today(), d = parseD(p.date);
   const future = d > t0, n = Math.abs(diffD(t0,d)), isDone = p.status==="done";
   const next = computeTasks().filter(x=>x.p.id===pid).slice(0,4);
@@ -2894,7 +2904,7 @@ function openPlanting(pid){
 
 /* ---------- 作付けの修正 ---------- */
 function openPlantingEdit(pid){
-  const p = state.plantings.find(x=>x.id===pid); if(!p) return;
+  const p = plantingById(pid); if(!p) return;
   pe = { pid, slots:slotsTouched(p), date:p.date, count:p.count, memo:p.memo||"" };
   renderPlantingEdit(true);
 }
@@ -2906,7 +2916,7 @@ function peChecks(p){
   return checkPlanting(pe.slots, p.cropId, pe.date, p.id);
 }
 function renderPlantingEdit(top){
-  const p = state.plantings.find(x=>x.id===pe.pid); if(!p) return;
+  const p = plantingById(pe.pid); if(!p) return;
   const c = cropById(p.cropId), bed = bedOf(p), bedId = bed.id;
   const nLogs = state.logs.filter(l=>l.plantingId===p.id).length;
   const ws = peChecks(p).filter(w=>w.level!=="good");
@@ -2941,8 +2951,8 @@ function syncPe(){ const ci = $("#pe-count"); if(ci) pe.count = parseInt(ci.valu
 
 /* ---------- 記録の修正 ---------- */
 function openLog(id){
-  const l = state.logs.find(x=>x.id===id); if(!l) return;
-  const p = state.plantings.find(x=>x.id===l.plantingId), c = p ? cropById(p.cropId) : null;
+  const l = logById(id); if(!l) return;
+  const p = plantingById(l.plantingId), c = p ? cropById(p.cropId) : null;
   const t = c ? c.tasks.find(x=>x.id===l.taskId) : null, isH = l.type==="harvest";
   showSheet(`<h3>${t?esc(t.name):"作業の記録"}</h3>
     <div class="sheet-sub">${c?esc(c.name):""}${p?`／${esc(bedOf(p).name)} 区画${slotNums(p)}`:""}</div>
@@ -2954,7 +2964,7 @@ function openLog(id){
 }
 /* 同じ日の収穫（複数件）の一覧 */
 function openHarvestDay(pid, date){
-  const p = state.plantings.find(x=>x.id===pid); if(!p) return;
+  const p = plantingById(pid); if(!p) return;
   const c = cropById(p.cropId), ls = state.logs.filter(l=>l.plantingId===pid && l.type==="harvest" && l.date===date).sort((a,b)=>(a.updatedAt||0)-(b.updatedAt||0));
   showSheet(`<h3>${esc(c.name)}の収穫　${jp(parseD(date))}</h3>
     <div class="sheet-sub">${esc(bedOf(p).name)} 区画${slotNums(p)}・${ls.length}回で計 <b>${ls.reduce((s,l)=>s+(l.qty||0),0)}${esc(c.unit)}</b></div>
@@ -2989,7 +2999,7 @@ document.addEventListener("keydown", e=>{
 });
 
 async function handle(act, el, ev){
-  const d = el.dataset, P = id => state.plantings.find(x=>x.id===id);
+  const d = el.dataset, P = plantingById;
   switch(act){
     case "open": openTask(d.p, d.t, d.d); break;
     case "close": closeSheet(); break;
@@ -3095,13 +3105,13 @@ async function handle(act, el, ev){
     case "log": openLog(d.l); break;
     case "harvest-day": openHarvestDay(d.p, d.d); break;
     case "log-save": {
-      const l = state.logs.find(x=>x.id===d.l); if(!l) break;
+      const l = logById(d.l); if(!l) break;
       const nd = ($("#lg-date")||{}).value; if(nd) l.date = nd;
       const q = $("#lg-qty"); if(q) l.qty = parseInt(q.value,10)||0;
       putLog(l); closeSheet(); renderAll(); toast("保存しました"); break;
     }
     case "log-del": {
-      const l = state.logs.find(x=>x.id===d.l); if(!l) break;
+      const l = logById(d.l); if(!l) break;
       const copy = Object.assign({}, l); delete copy._v;
       removeLog(l.id); closeSheet(); renderAll();
       toast("記録を削除しました", ()=>{ copy.id = uid("l"); putLog(copy); renderAll(); });
